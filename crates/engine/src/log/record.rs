@@ -273,7 +273,16 @@ mod tests {
         encode_into(&mut buf, 1, flags::NO_EXPIRY, 0, b"keep", b"one", b"").unwrap();
         let second_at = buf.len();
         encode_into(&mut buf, 2, flags::NO_EXPIRY, 0, b"drop-me", b"two", b"").unwrap();
-        encode_into(&mut buf, 3, flags::NO_EXPIRY, 0, b"also-keep", b"three", b"").unwrap();
+        encode_into(
+            &mut buf,
+            3,
+            flags::NO_EXPIRY,
+            0,
+            b"also-keep",
+            b"three",
+            b"",
+        )
+        .unwrap();
 
         // Flip one value byte in the middle record. Framing stays intact.
         let val = second_at + HEADER_LEN + b"drop-me".len();
