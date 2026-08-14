@@ -208,9 +208,7 @@ pub fn scan_sealed(bytes: &[u8]) -> Result<Vec<u64>> {
             break;
         }
         let body = &bytes[offset + HEADER_LEN..offset + rec_len];
-        if verify_crc(&hdr, header_buf, body, offset as u64).is_err() {
-            break;
-        }
+        verify_crc(&hdr, header_buf, body, offset as u64)?;
         good.push(offset as u64);
         offset += rec_len;
     }
