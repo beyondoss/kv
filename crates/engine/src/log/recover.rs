@@ -151,9 +151,11 @@ async fn rebuild_from_records(file: &LogFile, file_id: u32, index: &mut NsIndex)
                 break;
             }
         };
-        if verify_crc(&hdr, &header_buf, &body, offset).is_err() {
-            break;
-        }
+        // Sealed files are immutable. A CRC miss mid-file is bitrot, not a
+        // torn tail — later records are still there. Fail-stop so we don't
+        // rebuild an index that silently dropped the suffix. (The active
+        // file still truncates: that *is* a torn write.)
+        verify_crc(&hdr, &header_buf, &body, offset)?;
         apply_record(index, file_id, offset, &hdr, &body);
         offset += hdr.record_len() as u64;
     }
