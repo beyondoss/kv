@@ -991,13 +991,8 @@ impl NamespaceLog {
     }
 
     async fn flush_inner(&self) -> Result<()> {
-        // Drop file handles inside their cells.
-        self.sealed.borrow_mut().clear();
-        self.index.borrow_mut().clear();
-
-        // Unlink all data-* files (including current active — it's still held
-        // through the Rc until we replace it; on Linux the inode's blocks stay
-        // alive for the open handle and are freed when we drop the Rc).
+        // Unlink first. Clearing the index before a failed unlink returns Ok
+        // leaves RAM empty and disk intact — reopen resurrects the namespace.
         let to_unlink: Vec<PathBuf> = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries
                 .flatten()
@@ -1015,15 +1010,20 @@ impl NamespaceLog {
             .iter()
             .map(|p| monoio::fs::remove_file(p.clone()))
             .collect();
-        for (path, res) in to_unlink.iter().zip(join_all(unlink_futures).await) {
+        for (_path, res) in to_unlink.iter().zip(join_all(unlink_futures).await) {
             if let Err(e) = res {
-                warn!(path = %path.display(), error = %e, "failed to unlink data file during flush");
+                return Err(EngineError::Io { source: e });
             }
         }
 
+        self.sealed.borrow_mut().clear();
+        self.index.borrow_mut().clear();
+
         let path = self.dir.join(data_filename(0));
         let new_active = Rc::new(LogFile::open_rw(path, 0).await?);
-        sync_dir(&self.dir).await; // make the recreated file's directory entry durable
+        // open_rw does not truncate; a leftover inode would replay on reopen.
+        new_active.truncate_to(0).await?;
+        sync_dir(&self.dir).await;
         *self.active.borrow_mut() = new_active;
         self.unsynced_bytes.set(0);
         Ok(())
