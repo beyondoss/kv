@@ -269,6 +269,10 @@ pub struct LogFile {
     /// faithfully modeling a disk-full write without privileges or a real fill.
     #[cfg(test)]
     fail_next_write: Cell<bool>,
+    /// Test-only: bytes appended between footer body and trailer, modeling
+    /// a sibling put during rotate (two SQEs, no freeze).
+    #[cfg(test)]
+    footer_inject: Cell<Option<Vec<u8>>>,
 }
 
 impl LogFile {
@@ -290,6 +294,8 @@ impl LogFile {
             poisoned: Cell::new(false),
             #[cfg(test)]
             fail_next_write: Cell::new(false),
+            #[cfg(test)]
+            footer_inject: Cell::new(None),
         })
     }
 
@@ -305,6 +311,8 @@ impl LogFile {
             poisoned: Cell::new(false),
             #[cfg(test)]
             fail_next_write: Cell::new(false),
+            #[cfg(test)]
+            footer_inject: Cell::new(None),
         })
     }
 
@@ -313,6 +321,12 @@ impl LogFile {
     #[cfg(test)]
     pub(crate) fn force_next_write_failure(&self) {
         self.fail_next_write.set(true);
+    }
+
+    /// Test-only: land these bytes between footer body and trailer.
+    #[cfg(test)]
+    pub(crate) fn inject_between_footer_appends(&self, bytes: Vec<u8>) {
+        self.footer_inject.set(Some(bytes));
     }
 
     pub async fn size(&self) -> Result<u64> {
@@ -413,8 +427,8 @@ impl LogFile {
         trailer.extend_from_slice(&crc.to_le_bytes());
         trailer.extend_from_slice(&FOOTER_MAGIC.to_le_bytes());
 
+        body.extend_from_slice(&trailer);
         let (_, _) = self.append(body).await?;
-        let (_, _) = self.append(trailer).await?;
         self.sync().await?;
         Ok(())
     }
@@ -596,6 +610,33 @@ mod enospc_tests {
                 4,
                 "no bytes written past the good prefix"
             );
+        });
+    }
+
+    /// rotate's write_footer is two appends. A sibling put between them
+    /// splits body and trailer so read_footer CRC-fails.
+    #[test]
+    fn sibling_write_between_footer_parts_must_not_break_trailer() {
+        run(async {
+            let dir = TempDir::new().unwrap();
+            let f = LogFile::open_rw(dir.path().join("data-0000000000.log"), 0)
+                .await
+                .unwrap();
+            let (_, _) = f.append(b"keep-record".to_vec()).await.unwrap();
+            f.inject_between_footer_appends(b"SIBLING-PUT".to_vec());
+            let entry = FooterEntry {
+                key: bytes::Bytes::from_static(b"keep"),
+                record_offset: 0,
+                record_size: 11,
+                expires_at_ms: None,
+                tstamp_ms: 1,
+                value_hash: None,
+            };
+            f.write_footer(&[entry]).await.unwrap();
+            f.read_footer()
+                .await
+                .expect("footer must stay readable")
+                .expect("magic must still find a valid footer");
         });
     }
 }
