@@ -54,11 +54,11 @@ pub async fn open_namespace(dir: PathBuf) -> Result<OpenedFiles> {
 
     for (file_id, path) in data_files {
         let file = LogFile::open_ro(path, file_id).await?;
-        match file.read_footer().await? {
-            Some(entries) => {
+        match classify_footer(&file).await? {
+            FooterRead::Ok(entries) => {
                 apply_footer_entries(&mut index, file_id, &entries);
             }
-            None => {
+            FooterRead::Missing | FooterRead::Corrupt => {
                 warn!(
                     file_id,
                     "sealed file footer missing or corrupt; rebuilding from records \
@@ -72,34 +72,25 @@ pub async fn open_namespace(dir: PathBuf) -> Result<OpenedFiles> {
 
     // Check if the highest-id file was cleanly sealed on shutdown (footer present).
     // If so, load it as a sealed file and open a fresh empty active file.
+    // Footer CRC/range errors are bitrot of a completed trailer (ARCHITECTURE.md
+    // fallback), not a torn active write — rebuild and rotate, don't refuse open.
     let highest = LogFile::open_ro(active_path.clone(), active_id).await?;
-    let active = match highest.read_footer().await? {
-        Some(entries) => {
+    let active = match classify_footer(&highest).await? {
+        FooterRead::Ok(entries) => {
             apply_footer_entries(&mut index, active_id, &entries);
             sealed.push(highest);
-            let next_id = active_id.checked_add(1).ok_or(EngineError::BadRecord {
-                offset: 0,
-                reason: "file_id overflow on clean-shutdown recovery",
-            })?;
-            if next_id >= u32::MAX - 100 {
-                warn!(
-                    file_id = next_id,
-                    remaining = u32::MAX - next_id,
-                    "file_id nearing u32::MAX; compact sealed files to reclaim IDs"
-                );
-            }
-            let new_path = active_path
-                .parent()
-                .ok_or(EngineError::BadRecord {
-                    offset: 0,
-                    reason: "namespace data_dir has no parent; cannot compute next-file path",
-                })?
-                .join(crate::log::file::data_filename(next_id));
-            let active = LogFile::open_rw(new_path, next_id).await?;
-            crate::log::file::sync_dir(&dir).await; // new active after clean-shutdown recovery
-            active
+            open_next_active(&dir, &active_path, active_id).await?
         }
-        None => {
+        FooterRead::Corrupt => {
+            warn!(
+                file_id = active_id,
+                "highest file footer corrupt; rebuilding from records and rotating"
+            );
+            rebuild_from_records(&highest, active_id, &mut index).await?;
+            sealed.push(highest);
+            open_next_active(&dir, &active_path, active_id).await?
+        }
+        FooterRead::Missing => {
             drop(highest);
             let active = LogFile::open_rw(active_path, active_id).await?;
             replay_active(&active, active_id, &mut index).await?;
@@ -112,6 +103,51 @@ pub async fn open_namespace(dir: PathBuf) -> Result<OpenedFiles> {
         active,
         index,
     })
+}
+
+enum FooterRead {
+    Ok(Vec<FooterEntry>),
+    Missing,
+    Corrupt,
+}
+
+async fn classify_footer(file: &LogFile) -> Result<FooterRead> {
+    match file.read_footer().await {
+        Ok(Some(entries)) => Ok(FooterRead::Ok(entries)),
+        Ok(None) => Ok(FooterRead::Missing),
+        Err(EngineError::CrcMismatch { .. }) | Err(EngineError::BadRecord { .. }) => {
+            Ok(FooterRead::Corrupt)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn open_next_active(
+    dir: &std::path::Path,
+    active_path: &std::path::Path,
+    active_id: u32,
+) -> Result<LogFile> {
+    let next_id = active_id.checked_add(1).ok_or(EngineError::BadRecord {
+        offset: 0,
+        reason: "file_id overflow on clean-shutdown recovery",
+    })?;
+    if next_id >= u32::MAX - 100 {
+        warn!(
+            file_id = next_id,
+            remaining = u32::MAX - next_id,
+            "file_id nearing u32::MAX; compact sealed files to reclaim IDs"
+        );
+    }
+    let new_path = active_path
+        .parent()
+        .ok_or(EngineError::BadRecord {
+            offset: 0,
+            reason: "namespace data_dir has no parent; cannot compute next-file path",
+        })?
+        .join(crate::log::file::data_filename(next_id));
+    let active = LogFile::open_rw(new_path, next_id).await?;
+    crate::log::file::sync_dir(dir).await;
+    Ok(active)
 }
 
 fn apply_footer_entries(index: &mut NsIndex, file_id: u32, entries: &[FooterEntry]) {
