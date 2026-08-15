@@ -3010,6 +3010,45 @@ mod enospc_recovery_tests {
             );
         });
     }
+
+    /// `tombstone` used to `index.remove` *before* the append. A disk-full
+    /// write then left the key gone in RAM, so retry returned `Ok(None)`
+    /// ("already deleted") with no tombstone on disk. Reopen replayed the
+    /// PUT and the key came back.
+    #[test]
+    fn failed_tombstone_must_not_drop_the_key_from_the_index() {
+        run(async {
+            let path = TempDir::new().unwrap().path().to_path_buf();
+            let cfg = LogConfig {
+                rotate_threshold: 1 << 30,
+                fanout: 8,
+                value_sep_threshold: 1 << 20,
+            };
+            {
+                let log = NamespaceLog::open(path.clone(), cfg).await.unwrap();
+                log.put_full(Bytes::from_static(b"k"), b"v", &[], None)
+                    .await
+                    .unwrap();
+
+                log.active.borrow().force_next_write_failure();
+                let first = log.tombstone(b"k").await;
+                assert!(
+                    first.is_err(),
+                    "disk-full tombstone must error, got {first:?}"
+                );
+
+                assert!(
+                    log.index.borrow().get(b"k").is_some(),
+                    "failed tombstone must leave the key in the index so retry can write the record"
+                );
+                let retry = log.tombstone(b"k").await;
+                assert!(
+                    !matches!(retry, Ok(None)),
+                    "retry must not claim the key is already gone, got {retry:?}"
+                );
+            }
+        });
+    }
 }
 
 #[cfg(test)]
