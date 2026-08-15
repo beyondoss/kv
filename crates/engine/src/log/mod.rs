@@ -812,9 +812,20 @@ impl NamespaceLog {
         files.push((self.active.borrow().file_id, self.active()));
 
         let mut events = Vec::new();
-        for (_, file) in &files {
+        let active_id = self.active.borrow().file_id;
+        for (id, file) in &files {
             let end = file.data_end_offset().await;
-            scan_file_records(file, end, filter, since_revision, &self.values, &mut events).await?;
+            let sealed = *id != active_id;
+            scan_file_records(
+                file,
+                end,
+                filter,
+                since_revision,
+                &self.values,
+                &mut events,
+                sealed,
+            )
+            .await?;
         }
         // Sort by revision so callers see a clean chronological stream.
         events.sort_by_key(|e| match e {
@@ -1241,6 +1252,7 @@ async fn scan_file_records(
     since_revision: u64,
     values: &ValueStore,
     events: &mut Vec<crate::watch::WatchEvent>,
+    sealed: bool,
 ) -> Result<()> {
     use crate::watch::WatchEvent;
 
@@ -1280,6 +1292,13 @@ async fn scan_file_records(
             // this file at the first bad CRC — the record_len we'd skip forward by
             // is itself covered by the CRC and can't be trusted past a mismatch.
             if record::verify_crc(&hdr, &hdr_bytes, &body, offset).is_err() {
+                // Sealed files are immutable: a mid-file CRC is bitrot, not a
+                // torn tail. Returning Ok(prefix) makes watch catch-up look
+                // complete while later keys never arrive. The active file
+                // still stops — that *is* a torn write.
+                if sealed {
+                    return Err(EngineError::CrcMismatch { offset });
+                }
                 warn!(
                     offset,
                     "bad CRC during watch replay; stopping scan of this file"
