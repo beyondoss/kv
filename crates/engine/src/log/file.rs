@@ -250,6 +250,57 @@ pub fn reclaim_tmp_filename(file_id: u32) -> String {
     format!("data-{:010}.log.tmp", file_id)
 }
 
+pub fn replaces_filename(file_id: u32) -> String {
+    format!("data-{:010}.log.replaces", file_id)
+}
+
+/// File ids a compact said it superseded. Open skips those even if the
+/// unlinked `data-*.log` reappears (crash between rename and unlink).
+pub fn load_replaced_ids(dir: &Path) -> std::collections::HashSet<u32> {
+    let mut skip = std::collections::HashSet::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return skip;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.ends_with(".log.replaces") {
+            continue;
+        }
+        let Ok(body) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        for line in body.lines() {
+            if let Ok(id) = line.parse::<u32>() {
+                skip.insert(id);
+            }
+        }
+    }
+    skip
+}
+
+pub fn write_replaces(dir: &Path, new_id: u32, replaced: &[u32]) -> std::io::Result<()> {
+    let mut ids: Vec<u32> = replaced.to_vec();
+    for &id in replaced {
+        let p = dir.join(replaces_filename(id));
+        if let Ok(body) = std::fs::read_to_string(p) {
+            for line in body.lines() {
+                if let Ok(x) = line.parse::<u32>() {
+                    ids.push(x);
+                }
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let body = ids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(dir.join(replaces_filename(new_id)), body)
+}
+
 /// An open log file. Used for both active (writable) and sealed (read-only)
 /// files; the only difference is whether `append` is called.
 ///
