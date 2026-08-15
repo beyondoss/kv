@@ -3013,6 +3013,68 @@ mod enospc_recovery_tests {
 }
 
 #[cfg(test)]
+mod reclaim_leak_tests {
+    use super::*;
+    use crate::log::config::LogConfig;
+    use crate::log::file::data_filename;
+    use bytes::Bytes;
+    use tempfile::TempDir;
+
+    fn run<F: std::future::Future>(f: F) -> F::Output {
+        monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+            .enable_timer()
+            .build()
+            .expect("monoio runtime")
+            .block_on(f)
+    }
+
+    /// Reclaim unlinks old sealed files best-effort. If one leaks back onto
+    /// disk, apply_footer_entries insert-only resurrects deletes.
+    #[test]
+    fn leaked_old_sealed_file_must_not_resurrect_deleted_key() {
+        run(async {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().to_path_buf();
+            let cfg = LogConfig {
+                rotate_threshold: 1 << 40,
+                fanout: 2,
+                value_sep_threshold: 1 << 20,
+            };
+            {
+                let log = NamespaceLog::open(path.clone(), cfg).await.unwrap();
+                log.put_full(Bytes::from_static(b"keep"), b"one", &[], None)
+                    .await
+                    .unwrap();
+                log.put_full(Bytes::from_static(b"deleted"), b"gone", &[], None)
+                    .await
+                    .unwrap();
+                log.seal_active_for_shutdown().await.unwrap();
+            }
+            let leaked = path.join("leaked-data-0.log");
+            std::fs::copy(path.join(data_filename(0)), &leaked).unwrap();
+
+            {
+                let log = NamespaceLog::open(path.clone(), cfg).await.unwrap();
+                log.tombstone(b"deleted").await.unwrap();
+                log.reclaim().await.unwrap();
+            }
+
+            std::fs::copy(&leaked, path.join(data_filename(0))).unwrap();
+
+            let log = NamespaceLog::open(path, cfg).await.unwrap();
+            assert!(
+                log.index.borrow().get(b"keep").is_some(),
+                "live key must survive"
+            );
+            assert!(
+                log.index.borrow().get(b"deleted").is_none(),
+                "tombstoned key must not come back from a leaked pre-delete sealed file"
+            );
+        });
+    }
+}
+
+#[cfg(test)]
 mod fd_footprint_tests {
     use super::*;
     use crate::log::config::LogConfig;
