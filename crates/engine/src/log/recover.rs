@@ -6,7 +6,9 @@ use tracing::warn;
 use crate::error::{EngineError, Result};
 use crate::log::file::{FooterEntry, LogFile, list_data_files};
 use crate::log::index::{IndexEntry, NsIndex};
-use crate::log::record::{HEADER_LEN, flags as rflags, parse_header, verify_crc};
+use crate::log::record::{
+    HEADER_LEN, flags as rflags, has_later_valid_record, parse_header, verify_crc,
+};
 
 /// Result of opening a namespace directory.
 pub struct OpenedFiles {
@@ -143,9 +145,36 @@ async fn rebuild_from_records(file: &LogFile, file_id: u32, index: &mut NsIndex)
             Err(_) => break,
         };
         let body_size = hdr.body_len();
+        // Don't ask the pool for an inflated val_size (up to 4 GiB). A body
+        // that cannot fit in the remaining file is either a torn last write
+        // or mid-file length bitrot — distinguisher is a later CRC-ok record.
+        let remaining = total.saturating_sub(offset.saturating_add(HEADER_LEN as u64));
+        if (body_size as u64) > remaining {
+            let rest = if remaining == 0 {
+                Vec::new()
+            } else {
+                match file
+                    .read_at(offset + HEADER_LEN as u64, remaining as usize)
+                    .await
+                {
+                    Ok(b) => b.to_vec(),
+                    Err(e) => {
+                        warn!(file_id, offset, error = %e, "I/O error peeking sealed short body; stopping scan at this offset");
+                        break;
+                    }
+                }
+            };
+            if has_later_valid_record(&rest) {
+                return Err(EngineError::CrcMismatch { offset });
+            }
+            break;
+        }
         let body = match file.read_at(offset + HEADER_LEN as u64, body_size).await {
             Ok(b) if b.len() < body_size => {
-                return Err(EngineError::CrcMismatch { offset });
+                if has_later_valid_record(&b) {
+                    return Err(EngineError::CrcMismatch { offset });
+                }
+                break;
             }
             Ok(b) => b,
             Err(e) => {
