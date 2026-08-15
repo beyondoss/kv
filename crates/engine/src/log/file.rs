@@ -326,23 +326,25 @@ impl LogFile {
 
     /// Returns the byte offset where record data ends — stops before the footer
     /// in sealed files so that `scan_since` doesn't misparse footer bytes as records.
+    ///
+    /// `body_len` in the trailer is outside the CRC. Trusting it unauthenticated
+    /// lets a flip collapse this to 0 and blind watch catch-up. Reuse
+    /// [`read_footer`]'s range+CRC check; on any miss scan to EOF.
     pub async fn data_end_offset(&self) -> u64 {
         let total = self.write_offset.get();
         if total < FOOTER_TRAILER_LEN {
             return total;
         }
-        let Ok(magic_bytes) = self.read_exact(total - 8, 8).await else {
-            return total;
-        };
-        let magic = u64::from_le_bytes(<[u8; 8]>::try_from(&magic_bytes[..]).unwrap_or([0u8; 8]));
-        if magic != FOOTER_MAGIC {
-            return total;
+        match self.read_footer().await {
+            Ok(Some(entries)) => {
+                let body_len: u64 = entries.iter().map(|e| e.encoded_size() as u64).sum();
+                match FOOTER_TRAILER_LEN.checked_add(body_len) {
+                    Some(n) => total.saturating_sub(n),
+                    None => total,
+                }
+            }
+            Ok(None) | Err(_) => total,
         }
-        let Ok(blen_bytes) = self.read_exact(total - FOOTER_TRAILER_LEN, 8).await else {
-            return total;
-        };
-        let body_len = u64::from_le_bytes(<[u8; 8]>::try_from(&blen_bytes[..]).unwrap_or([0u8; 8]));
-        total.saturating_sub(FOOTER_TRAILER_LEN + body_len)
     }
 
     /// Append a buffer at an offset reserved atomically *before* awaiting the
