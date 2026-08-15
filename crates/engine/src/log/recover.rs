@@ -276,5 +276,10 @@ fn apply_record(
                 "value-separated record without a 16-byte hash; ignoring sidecar entry"
             );
         }
+    } else {
+        // Match the live write path (`apply_valsep_insert`): an inline
+        // overwrite must drop the previous VALUE_SEP hash so reopen +
+        // sweep_orphans does not resurrect the blob.
+        index.set_valsep(&key_bytes, None);
     }
 }
