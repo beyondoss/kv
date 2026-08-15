@@ -519,12 +519,11 @@ impl NamespaceLog {
         let _wg = self.begin_write()?;
         let _w = self.wlock(key).lock().await; // serialize writes to this key
         let old_hash = {
-            let mut index = self.index.borrow_mut();
-            let h = index.valsep(key);
-            if index.remove(key).is_none() {
+            let index = self.index.borrow();
+            if index.get(key).is_none() {
                 return Ok(None);
             }
-            h
+            index.valsep(key)
         };
         let tstamp = self.next_tstamp();
         let mut buf = pool_acquire_write(HEADER_LEN + key.len());
@@ -534,6 +533,10 @@ impl NamespaceLog {
         let (_, buf) = active.append(buf).await?;
         pool_release_write(buf);
         self.unsynced_bytes.set(self.unsynced_bytes.get() + buf_len);
+        {
+            let mut index = self.index.borrow_mut();
+            index.remove(key);
+        }
         if let Some(h) = old_hash {
             self.values.unref(&h);
         }
@@ -559,13 +562,9 @@ impl NamespaceLog {
         if current_rev != Some(expected_rev) {
             return Ok(None);
         }
-        let old_hash = {
-            let mut index = self.index.borrow_mut();
-            let h = index.valsep(key);
-            index.remove(key);
-            h
-        };
-        // Disk write (yields, but index already updated)
+        let old_hash = self.index.borrow().valsep(key);
+        // Stripe lock holds the key; append first so a failed write does
+        // not make retry return Ok(None) with no tombstone on disk.
         let tstamp = self.next_tstamp();
         let mut buf = pool_acquire_write(HEADER_LEN + key.len());
         record::encode_into(&mut buf, tstamp, rflags::TOMBSTONE, 0, key, &[], &[])?;
@@ -574,6 +573,10 @@ impl NamespaceLog {
         let (_, buf) = active.append(buf).await?;
         pool_release_write(buf);
         self.unsynced_bytes.set(self.unsynced_bytes.get() + buf_len);
+        {
+            let mut index = self.index.borrow_mut();
+            index.remove(key);
+        }
         if let Some(h) = old_hash {
             self.values.unref(&h);
         }
