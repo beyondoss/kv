@@ -427,12 +427,8 @@ impl LogFile {
         trailer.extend_from_slice(&crc.to_le_bytes());
         trailer.extend_from_slice(&FOOTER_MAGIC.to_le_bytes());
 
+        body.extend_from_slice(&trailer);
         let (_, _) = self.append(body).await?;
-        #[cfg(test)]
-        if let Some(inj) = self.footer_inject.take() {
-            let (_, _) = self.append(inj).await?;
-        }
-        let (_, _) = self.append(trailer).await?;
         self.sync().await?;
         Ok(())
     }
