@@ -303,4 +303,24 @@ mod tests {
         let offs = scan_sealed(&buf).expect("torn tail is not corruption");
         assert_eq!(offs, vec![0]);
     }
+
+    /// A mid-file val_size inflate that does not fit in the file never
+    /// reaches CRC. Treating it as a torn tail drops every later record.
+    #[test]
+    fn sealed_inflated_mid_file_length_is_not_a_silent_tail() {
+        let mut buf = Vec::new();
+        encode_into(&mut buf, 1, flags::NO_EXPIRY, 0, b"keep", b"one", b"").unwrap();
+        let second_at = buf.len();
+        encode_into(&mut buf, 2, flags::NO_EXPIRY, 0, b"drop-me", b"two", b"").unwrap();
+        encode_into(&mut buf, 3, flags::NO_EXPIRY, 0, b"also-keep", b"three", b"").unwrap();
+
+        buf[second_at + 29..second_at + 33].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+
+        let err = scan_sealed(&buf)
+            .expect_err("inflated mid-file length in a sealed image is corruption");
+        assert!(
+            matches!(err, EngineError::CrcMismatch { offset } if offset == second_at as u64),
+            "got {err:?}"
+        );
+    }
 }
