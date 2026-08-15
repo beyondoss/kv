@@ -2701,6 +2701,72 @@ mod watch_valuesep_tests {
             }
         });
     }
+
+    /// rebuild_from_records already fail-stops on a sealed mid-file CRC.
+    /// scan_since (watch catch-up) used to return Ok([keep]) and drop the
+    /// suffix. A bitrot mid-sealed-file is not a torn tail.
+    #[test]
+    fn scan_since_sealed_mid_crc_is_not_a_silent_prefix() {
+        use crate::error::EngineError;
+        use crate::log::file::data_filename;
+        use crate::log::record::{HEADER_LEN, parse_header};
+
+        run(async {
+            let dir = TempDir::new().unwrap();
+            let cfg = LogConfig {
+                rotate_threshold: 1 << 40,
+                fanout: 8,
+                value_sep_threshold: 1 << 20,
+            };
+            let log = NamespaceLog::open(dir.path().to_path_buf(), cfg)
+                .await
+                .unwrap();
+            log.put_full(Bytes::from_static(b"keep"), b"one", &[], None)
+                .await
+                .unwrap();
+            log.put_full(Bytes::from_static(b"drop-me"), b"two", &[], None)
+                .await
+                .unwrap();
+            log.put_full(Bytes::from_static(b"also-keep"), b"three", &[], None)
+                .await
+                .unwrap();
+            log.reclaim().await.unwrap();
+
+            let sealed = dir.path().join(data_filename(0));
+            let mut buf = std::fs::read(&sealed).unwrap();
+            let mut offset = 0usize;
+            let mut recs = Vec::new();
+            while offset + HEADER_LEN <= buf.len() {
+                let Ok(hdr) = parse_header(&buf[offset..offset + HEADER_LEN], offset as u64) else {
+                    break;
+                };
+                let rec_len = hdr.record_len();
+                if offset + rec_len > buf.len() {
+                    break;
+                }
+                recs.push((offset, hdr));
+                offset += rec_len;
+            }
+            assert!(
+                recs.len() >= 3,
+                "reclaim should have sealed all three records, got {}",
+                recs.len()
+            );
+            let (second_at, second) = recs[1];
+            let val = second_at + HEADER_LEN + second.key_size as usize;
+            buf[val] ^= 0x01;
+            std::fs::write(&sealed, &buf).unwrap();
+
+            let err = log
+                .scan_since(&KeyFilter::Prefix(b""), 0)
+                .await
+                .expect_err("sealed mid-file CRC must fail-stop watch catch-up");
+            assert!(
+                matches!(err, EngineError::CrcMismatch { .. }),
+                "got {err:?}"
+            );
+        });
+    }
 }
 
 #[cfg(test)]
