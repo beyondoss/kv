@@ -519,12 +519,11 @@ impl NamespaceLog {
         let _wg = self.begin_write()?;
         let _w = self.wlock(key).lock().await; // serialize writes to this key
         let old_hash = {
-            let mut index = self.index.borrow_mut();
-            let h = index.valsep(key);
-            if index.remove(key).is_none() {
+            let index = self.index.borrow();
+            if index.get(key).is_none() {
                 return Ok(None);
             }
-            h
+            index.valsep(key)
         };
         let tstamp = self.next_tstamp();
         let mut buf = pool_acquire_write(HEADER_LEN + key.len());
@@ -534,6 +533,10 @@ impl NamespaceLog {
         let (_, buf) = active.append(buf).await?;
         pool_release_write(buf);
         self.unsynced_bytes.set(self.unsynced_bytes.get() + buf_len);
+        {
+            let mut index = self.index.borrow_mut();
+            index.remove(key);
+        }
         if let Some(h) = old_hash {
             self.values.unref(&h);
         }
@@ -559,13 +562,9 @@ impl NamespaceLog {
         if current_rev != Some(expected_rev) {
             return Ok(None);
         }
-        let old_hash = {
-            let mut index = self.index.borrow_mut();
-            let h = index.valsep(key);
-            index.remove(key);
-            h
-        };
-        // Disk write (yields, but index already updated)
+        let old_hash = self.index.borrow().valsep(key);
+        // Stripe lock holds the key; append first so a failed write does
+        // not make retry return Ok(None) with no tombstone on disk.
         let tstamp = self.next_tstamp();
         let mut buf = pool_acquire_write(HEADER_LEN + key.len());
         record::encode_into(&mut buf, tstamp, rflags::TOMBSTONE, 0, key, &[], &[])?;
@@ -574,6 +573,10 @@ impl NamespaceLog {
         let (_, buf) = active.append(buf).await?;
         pool_release_write(buf);
         self.unsynced_bytes.set(self.unsynced_bytes.get() + buf_len);
+        {
+            let mut index = self.index.borrow_mut();
+            index.remove(key);
+        }
         if let Some(h) = old_hash {
             self.values.unref(&h);
         }
@@ -3008,6 +3011,45 @@ mod enospc_recovery_tests {
                 log.index.borrow().get(b"k4").is_none(),
                 "blocked write absent after recovery"
             );
+        });
+    }
+
+    /// `tombstone` used to `index.remove` *before* the append. A disk-full
+    /// write then left the key gone in RAM, so retry returned `Ok(None)`
+    /// ("already deleted") with no tombstone on disk. Reopen replayed the
+    /// PUT and the key came back.
+    #[test]
+    fn failed_tombstone_must_not_drop_the_key_from_the_index() {
+        run(async {
+            let path = TempDir::new().unwrap().path().to_path_buf();
+            let cfg = LogConfig {
+                rotate_threshold: 1 << 30,
+                fanout: 8,
+                value_sep_threshold: 1 << 20,
+            };
+            {
+                let log = NamespaceLog::open(path.clone(), cfg).await.unwrap();
+                log.put_full(Bytes::from_static(b"k"), b"v", &[], None)
+                    .await
+                    .unwrap();
+
+                log.active.borrow().force_next_write_failure();
+                let first = log.tombstone(b"k").await;
+                assert!(
+                    first.is_err(),
+                    "disk-full tombstone must error, got {first:?}"
+                );
+
+                assert!(
+                    log.index.borrow().get(b"k").is_some(),
+                    "failed tombstone must leave the key in the index so retry can write the record"
+                );
+                let retry = log.tombstone(b"k").await;
+                assert!(
+                    !matches!(retry, Ok(None)),
+                    "retry must not claim the key is already gone, got {retry:?}"
+                );
+            }
         });
     }
 }
