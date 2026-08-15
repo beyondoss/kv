@@ -144,7 +144,9 @@ async fn rebuild_from_records(file: &LogFile, file_id: u32, index: &mut NsIndex)
         };
         let body_size = hdr.body_len();
         let body = match file.read_at(offset + HEADER_LEN as u64, body_size).await {
-            Ok(b) if b.len() < body_size => break,
+            Ok(b) if b.len() < body_size => {
+                return Err(EngineError::CrcMismatch { offset });
+            }
             Ok(b) => b,
             Err(e) => {
                 warn!(file_id, offset, error = %e, "I/O error reading sealed file body; stopping scan at this offset");

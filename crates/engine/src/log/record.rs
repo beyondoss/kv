@@ -205,6 +205,16 @@ pub fn scan_sealed(bytes: &[u8]) -> Result<Vec<u64>> {
         };
         let rec_len = hdr.record_len();
         if offset + rec_len > bytes.len() {
+            // A complete header that claims a body past EOF is length
+            // bitrot, not a torn last write: the length fields sit
+            // inside the CRC'd header, so a genuine torn tail is a
+            // short header (`< HEADER_LEN` above). Fail-stop so a
+            // mid-file inflate cannot drop later sealed records.
+            if offset + HEADER_LEN <= bytes.len() {
+                return Err(EngineError::CrcMismatch {
+                    offset: offset as u64,
+                });
+            }
             break;
         }
         let body = &bytes[offset + HEADER_LEN..offset + rec_len];
