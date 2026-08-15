@@ -31,6 +31,8 @@ pub struct OpenedFiles {
 pub async fn open_namespace(dir: PathBuf) -> Result<OpenedFiles> {
     std::fs::create_dir_all(&dir)?;
     let mut data_files = list_data_files(&dir)?;
+    let replaced = crate::log::file::load_replaced_ids(&dir);
+    data_files.retain(|(id, _)| !replaced.contains(id));
 
     let mut index = NsIndex::new();
     let mut sealed: Vec<LogFile> = Vec::new();

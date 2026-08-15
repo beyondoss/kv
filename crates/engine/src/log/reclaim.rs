@@ -129,6 +129,15 @@ pub async fn reclaim_namespace(
     // already unlinked below — losing the compacted data.
     crate::log::file::sync_dir(&dir).await;
 
+    // Durable "these ids are dead" before unlink. Open ignores them even
+    // if unlink fails or a crash leaves the old data-*.log behind.
+    let replaced: Vec<u32> = sealed_files.iter().map(|f| f.file_id).collect();
+    if let Err(e) = crate::log::file::write_replaces(&dir, next_file_id, &replaced) {
+        warn!(error = %e, "failed to write replaces sidecar; leaked inputs may resurrect deletes");
+    } else {
+        crate::log::file::sync_dir(&dir).await;
+    }
+
     let live_keys = new_entries.len() as u64;
 
     // Unlink all old sealed files concurrently via io_uring.
