@@ -3013,6 +3013,60 @@ mod enospc_recovery_tests {
 }
 
 #[cfg(test)]
+mod footer_crc_rebuild_tests {
+    use super::*;
+    use crate::log::config::LogConfig;
+    use crate::log::file::{FOOTER_TRAILER_LEN, data_filename};
+    use bytes::Bytes;
+    use tempfile::TempDir;
+
+    fn run<F: std::future::Future>(f: F) -> F::Output {
+        monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+            .enable_timer()
+            .build()
+            .expect("monoio runtime")
+            .block_on(f)
+    }
+
+    /// ARCHITECTURE.md: sealed footer CRC fail → rebuild from records.
+    /// `read_footer().await?` currently refuses the whole namespace.
+    #[test]
+    fn footer_crc_mismatch_falls_back_to_rebuild() {
+        run(async {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().to_path_buf();
+            let cfg = LogConfig {
+                rotate_threshold: 1 << 40,
+                fanout: 8,
+                value_sep_threshold: 1 << 20,
+            };
+            {
+                let log = NamespaceLog::open(path.clone(), cfg).await.unwrap();
+                log.put_full(Bytes::from_static(b"k"), b"v", &[], None)
+                    .await
+                    .unwrap();
+                log.seal_active_for_shutdown().await.unwrap();
+            }
+            let f0 = path.join(data_filename(0));
+            let mut bytes = std::fs::read(&f0).unwrap();
+            assert!(bytes.len() as u64 >= FOOTER_TRAILER_LEN);
+            // Trailer: [body_len 8][crc 8][magic 8]. Flip CRC, keep magic.
+            let crc_at = bytes.len() - 16;
+            bytes[crc_at] ^= 0x01;
+            std::fs::write(&f0, &bytes).unwrap();
+
+            let log = NamespaceLog::open(path, cfg)
+                .await
+                .expect("corrupt footer CRC must rebuild, not refuse the namespace");
+            assert!(
+                log.index.borrow().get(b"k").is_some(),
+                "rebuild from records must recover the key"
+            );
+        });
+    }
+}
+
+#[cfg(test)]
 mod fd_footprint_tests {
     use super::*;
     use crate::log::config::LogConfig;
