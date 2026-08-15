@@ -598,4 +598,33 @@ mod enospc_tests {
             );
         });
     }
+
+    /// `body_len` sits outside the footer CRC. Trusting it blinds
+    /// `scan_since`: `body_len = records_end` → `data_end_offset = 0`.
+    #[test]
+    fn footer_body_len_inflate_must_not_blind_data_end() {
+        run(async {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("data-0000000000.log");
+            let f = LogFile::open_rw(path.clone(), 0).await.unwrap();
+            let (_, _) = f.append(b"keep-record-bytes".to_vec()).await.unwrap();
+            let records_end = f.write_offset();
+            f.write_footer(&[]).await.unwrap();
+            let total = f.write_offset();
+            assert!(total > records_end);
+
+            // Flip the trailer body_len (first 8 bytes of the 24-byte trailer)
+            // to claim the whole file is footer. Magic stays intact.
+            let mut bytes = std::fs::read(&path).unwrap();
+            let blen_at = bytes.len() - FOOTER_TRAILER_LEN as usize;
+            bytes[blen_at..blen_at + 8].copy_from_slice(&records_end.to_le_bytes());
+            std::fs::write(&path, &bytes).unwrap();
+
+            let end = f.data_end_offset().await;
+            assert_eq!(
+                end, total,
+                "unauthenticated body_len must not collapse data_end to 0 (got {end}, total {total}, records_end {records_end})"
+            );
+        });
+    }
 }
