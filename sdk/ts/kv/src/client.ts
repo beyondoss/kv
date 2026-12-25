@@ -339,13 +339,15 @@ export interface KvHttpClientOptions extends KvBaseClientOptions {
   namespace?: string;
   /**
    * Custom `fetch` implementation for connection pooling or test mocking.
-   * When provided, takes precedence over `tls`.
+   * Cannot be combined with `tls`.
    */
   fetch?: typeof globalThis.fetch;
   /**
-   * TLS / mTLS options. When provided (and `fetch` is not), the SDK builds a
-   * TLS-aware fetch — undici `Agent` on Node/Bun, `Deno.createHttpClient` on Deno.
-   * See {@link TlsOptions} for per-runtime behaviour.
+   * TLS / mTLS options. The SDK builds a TLS-aware fetch — undici `Agent` on
+   * Node/Bun, `Deno.createHttpClient` on Deno. Settings that cannot be applied
+   * are an error, never ignored: with a custom `fetch` or a non-`https:` URL
+   * the client throws on creation; where `undici` cannot be loaded (browsers,
+   * edge runtimes) every request fails and nothing is sent.
    */
   tls?: TlsOptions;
   /**
