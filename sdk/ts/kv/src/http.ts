@@ -27,6 +27,22 @@ import { makeEntry } from "./kv-types.js";
 import type { components } from "./types.js";
 import { camelize } from "./utils/camelize.js";
 
+/** The certificate settings the caller actually supplied, e.g. `tls.ca`. */
+function tlsSettings(tls: TlsOptions | undefined): string {
+  return (["ca", "cert", "key"] as const)
+    .filter((k) => tls?.[k] != null)
+    .map((k) => `tls.${k}`)
+    .join(", ");
+}
+
+function tlsError(settings: string, why: string): KvError {
+  return new KvError(
+    "invalid_request",
+    `${settings} could not be used: ${why}. Nothing was sent.`,
+    0,
+  );
+}
+
 function buildTlsFetchPromise(
   tls: TlsOptions,
 ): Promise<typeof globalThis.fetch> {
@@ -40,6 +56,9 @@ function buildTlsFetchPromise(
   ) {
     const client = g.Deno.createHttpClient({
       caCerts: cas,
+      // Deno 2 names these `cert` / `key`; Deno 1 `certChain` / `privateKey`.
+      cert: tls.cert,
+      key: tls.key,
       certChain: tls.cert,
       privateKey: tls.key,
     });
@@ -61,7 +80,15 @@ function buildTlsFetchPromise(
       return (url: RequestInfo | URL, init?: RequestInit) =>
         f(url, { ...(init ?? {}), dispatcher: agent }) as Promise<Response>;
     })
-    .catch(() => globalThis.fetch);
+    .catch((err: unknown) => {
+      const settings = tlsSettings(tls);
+      if (!settings) return globalThis.fetch;
+      throw tlsError(
+        settings,
+        "they need Node, Bun or Deno with the `undici` package loadable"
+          + ` (npm install undici); loading it failed: ${String(err)}`,
+      );
+    });
 }
 
 interface BatchGetResult {
@@ -142,19 +169,27 @@ export function createHttpKvClient(opts: KvHttpClientOptions): KvHttpClient {
   const retries = opts.retries ?? 2;
   const { timeout, onRequest, onResponse, onMetadataParseError } = opts;
 
+  const settings = tlsSettings(opts.tls);
+  if (settings && opts.fetch) {
+    throw tlsError(
+      settings,
+      "a custom `fetch` was given too; pass one or the other"
+        + " (configure the certificates on your own `fetch`)",
+    );
+  }
+  if (settings && !/^https:/i.test(base)) {
+    throw tlsError(settings, "the URL is not https://");
+  }
+
   let fetchFn: typeof globalThis.fetch;
   if (opts.fetch) {
     fetchFn = opts.fetch;
   } else if (opts.tls) {
     const tlsFetchPromise = buildTlsFetchPromise(opts.tls);
-    let resolvedTls: typeof globalThis.fetch | undefined;
-    const tlsInit = tlsFetchPromise.then((f) => {
-      resolvedTls = f;
-    });
-    fetchFn = async (url, init) => {
-      if (!resolvedTls) await tlsInit;
-      return (resolvedTls ?? globalThis.fetch)(url, init);
-    };
+    // A load failure is thrown by each request; this only stops it from being
+    // an unhandled rejection before the first one.
+    tlsFetchPromise.catch(() => {});
+    fetchFn = async (url, init) => (await tlsFetchPromise)(url, init);
   } else {
     fetchFn = globalThis.fetch;
   }
